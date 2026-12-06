@@ -17,6 +17,7 @@ source "$TEST_ROOT_DIR/deploy.sh"
 # daemon or Cloudflare connector.
 (
   refresh_log="$TEST_TMP_DIR/refresh.log"
+  python3() { return 1; }
   detect_nginx_conf_dest() { printf '%s\n' "$TEST_TMP_DIR/nginx.conf"; }
   need_cmd() { :; }
   install_nginx_conf() { printf 'nginx-install\n' >> "$refresh_log"; return 0; }
@@ -25,7 +26,9 @@ source "$TEST_ROOT_DIR/deploy.sh"
   stop_auth_service() { printf 'auth-stop\n' >> "$refresh_log"; }
   start_auth_service() { printf 'auth-start\n' >> "$refresh_log"; }
   check_auth() { return 0; }
-  refresh_web_services 'https://demo.example.com' >/dev/null
+  refresh_web_services 'https://demo.example.com' >/dev/null 2>"$refresh_log.stderr"
+  grep -Fq 'Voice transcription is unavailable' "$refresh_log.stderr" \
+    || fail "web refresh did not warn about the missing transcription runtime"
   grep -Fxq 'nginx-install' "$refresh_log" \
     || fail "web refresh did not install the nginx config"
   grep -Fxq 'nginx-reload' "$refresh_log" \
