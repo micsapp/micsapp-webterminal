@@ -31,7 +31,7 @@ Browser (HTTPS)
 
 ## Environment
 
-- WSL2 (no systemd) — uses `service` commands and nohup/tmux
+- WSL2 — uses systemd when it is enabled, otherwise `service` commands and nohup/tmux
 - `/home/mli/bin/ss` is broken — use `/usr/sbin/ss` or `lsof` for port checks
 - Tunnel config: `~/.cloudflared/config.yml`, cloudflared runs in tmux session `cloudflared`
 

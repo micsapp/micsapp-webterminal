@@ -16,7 +16,8 @@ Browser-based multi-tenant terminal: sshd -> ttyd (per-user, ports 7700+) -> ngi
 1. **Dual-file sync**: `auth.py` and `cf_tunnel_install.sh` contain the same Python+HTML+JS code. Any change to auth.py MUST be replicated in cf_tunnel_install.sh (the embedded copy starting around line 506).
 2. **No external Python deps**: auth.py uses only stdlib. Do not add pip dependencies.
 3. **Absolute paths for port checks**: Use `/usr/sbin/ss` or `lsof`, never `/home/mli/bin/ss` (broken).
-4. **WSL2 environment**: No systemd. Use `service` commands and nohup/tmux for process management.
+4. **Process management depends on the host**: Check with `pidof systemd`. With systemd (including the current WSL2 host), auth.py is the user unit `ttyd-auth.service` (`systemctl --user`), and nginx, sshd and `cloudflared-<tunnel>.service` are system units. Without it, `deploy.sh` falls back to `service`, nohup and tmux; macOS uses launchd for auth.py. Prefer `./deploy.sh` over restarting services by hand.
+5. **Work directly on `main`**: Make and commit changes on the `main` branch. Do not create a feature branch or pull request unless the user asks for one. This overrides any default "branch first" behavior.
 
 ## Architecture Details
 
