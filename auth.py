@@ -4463,12 +4463,30 @@ function tabFolderName(path) {
   return parts.length ? parts[parts.length - 1] : '/';
 }
 
-function tabAutoLabel(t) {
-  const dir = tabFolderName(t.cwd);
-  let cmd = t.lastCmd || '';
-  if (!cmd && t.curCmd && !IDLE_SHELL_RE.test(t.curCmd)) cmd = t.curCmd;
+// "<folder>: <command>" from a tmux window's folder, the command the PS0
+// hook stored, and the program running in it. Tabs and the session list both
+// use it, so they always agree.
+function metaAutoLabel(path, lastCmd, curCmd) {
+  const dir = tabFolderName(path);
+  let cmd = lastCmd || '';
+  if (!cmd && curCmd && !IDLE_SHELL_RE.test(curCmd)) cmd = curCmd;
   if (dir && cmd) return dir + ': ' + cmd;
   return dir || cmd;
+}
+
+function tabAutoLabel(t) {
+  return metaAutoLabel(t.cwd, t.lastCmd, t.curCmd);
+}
+
+// Session list rows: same rule as tabs. A window with a typed name, or a
+// remote SSH window, keeps its name.
+function sessionAutoLabel(s) {
+  if (s.serverId || !DEFAULT_TAB_NAME_RE.test(s.name || '')) return '';
+  return metaAutoLabel(s.path, s.lastCmd, s.cmd);
+}
+
+function sessionDisplayName(s) {
+  return sessionAutoLabel(s) || s.name;
 }
 
 function tabDisplayName(t) {
@@ -4736,6 +4754,8 @@ function renderSessionList(sessions) {
   const body = document.getElementById('sessionsList');
   if (!body) return;
   reconcileSessionNames(sessions);
+  // Fresh folder/command data: bring the tab labels up to date as well.
+  applyTabMeta(sessions);
   sessLast = sessions;
   if (!sessions.length) {
     body.innerHTML = '<div style="color:#9a9abf;padding:16px">No live sessions found.</div>';
@@ -4750,7 +4770,14 @@ function renderSessionList(sessions) {
   body.innerHTML = '';
   sessions.forEach(s => {
     const here = openHere.has(s.slot);
-    const sub = [s.cmd, sessFmtAgo(s.activity), (parseInt(s.panes, 10) > 1 ? s.panes + ' panes' : '')].filter(Boolean).join(' · ');
+    const label = sessionDisplayName(s);
+    // When the label replaces the window's name, keep that name in the
+    // sub-line: rename and the tmux window still go by it.
+    const sub = [label !== s.name ? s.name : '', 'slot ' + s.slot, s.cmd, sessFmtAgo(s.activity),
+                 (parseInt(s.panes, 10) > 1 ? s.panes + ' panes' : '')].filter(Boolean).join(' · ');
+    const tip = [label];
+    if (label !== s.name) tip.push(s.name);
+    if (!s.serverId && s.path) tip.push(s.path);
     const row = document.createElement('div');
     row.className = 'session-row';
     const cb = document.createElement('input');
@@ -4762,10 +4789,11 @@ function renderSessionList(sessions) {
     row.appendChild(cb);
     const info = document.createElement('div');
     info.className = 'session-info';
-    info.innerHTML = '<div class="session-name">' + sessEscHtml(s.name)
+    info.title = tip.join('\\n');
+    info.innerHTML = '<div class="session-name">' + sessEscHtml(label)
                    + (here ? ' <span class="session-badge">open here</span>' : '')
                    + (sessIsSendable(s) ? '' : ' <span class="session-badge remote">remote</span>') + '</div>'
-                   + '<div class="session-sub">slot ' + s.slot + (sub ? ' · ' + sessEscHtml(sub) : '') + '</div>';
+                   + '<div class="session-sub">' + sessEscHtml(sub) + '</div>';
     const actions = document.createElement('div');
     actions.className = 'session-actions';
     const openBtn = document.createElement('button');
@@ -4776,7 +4804,7 @@ function renderSessionList(sessions) {
     killBtn.className = 'fp-btn danger';
     killBtn.innerHTML = '&#10005;';
     killBtn.title = 'Kill session';
-    killBtn.onclick = (ev) => { ev.stopPropagation(); killSession(s.slot, s.name); };
+    killBtn.onclick = (ev) => { ev.stopPropagation(); killSession(s.slot, label); };
     actions.appendChild(openBtn);
     actions.appendChild(killBtn);
     row.appendChild(info);
