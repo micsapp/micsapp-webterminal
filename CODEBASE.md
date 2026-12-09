@@ -33,7 +33,7 @@ Browser (HTTPS)
 
 - WSL2 — uses systemd when it is enabled, otherwise `service` commands and nohup/tmux
 - `/home/mli/bin/ss` is broken — use `/usr/sbin/ss` or `lsof` for port checks
-- Tunnel config: `~/.cloudflared/config.yml`, cloudflared runs in tmux session `cloudflared`
+- Tunnel config: `~/.cloudflared/config.yml`, cloudflared runs as `cloudflared-<tunnel>.service` with systemd, otherwise in tmux session `cloudflared`
 
 ---
 
