@@ -4241,18 +4241,20 @@ function addDesktopTab() {
   loadDesktopIframe(iframe, tab);
 }
 
+// Shell code that sets $W to the id of the window at exactly this slot, or to
+// nothing when it is gone. Target "$W", never "main:<slot>": without a window
+// 5, tmux takes "main:5" as a name and picks one called "5foo".
+function tmuxFindWindow(slot) {
+  return 'W=$(tmux list-windows -t ' + TMUX_SESSION + " -F '#{window_index} #{window_id}' 2>/dev/null | sed -n 's/^" + slot + " //p')";
+}
+
 // Explicitly tear down a single tab's tmux window. The server no longer infers
 // deletions from a client's tab list (that wiped other devices' sessions), so a
 // closed tab must close its own window directly. Shell tabs only — desktop tabs
 // are VNC and have no tmux window.
-//
-// The window is killed by id, found by its exact index. "-t main:5" is not
-// exact: when slot 5 is already gone, tmux falls back to window names and
-// would kill one called "5foo".
 function killTabWindow(slot) {
   if (!Number.isInteger(slot)) return;
-  const cmd = 'W=$(tmux list-windows -t ' + TMUX_SESSION + " -F '#{window_index} #{window_id}' 2>/dev/null | sed -n 's/^" + slot + " //p'); "
-            + '[ -z "$W" ] || tmux kill-window -t "$W" 2>/dev/null || true';
+  const cmd = tmuxFindWindow(slot) + '; [ -z "$W" ] || tmux kill-window -t "$W" 2>/dev/null || true';
   fetch('/api/exec', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -4659,8 +4661,9 @@ function sessEscHtml(s) {
 // reverting to the running command.
 async function syncWindowName(slot, name, refreshOpenManager) {
   if (!Number.isInteger(slot) || !name) throw new Error('invalid session name');
-  const cmd = 'tmux setw -t ' + TMUX_SESSION + ':' + slot + ' automatic-rename off 2>/dev/null; '
-            + 'tmux rename-window -t ' + TMUX_SESSION + ':' + slot + ' ' + sessShqStrict(name) + ' 2>/dev/null';
+  const cmd = tmuxFindWindow(slot) + '; [ -n "$W" ] || { echo "its session has ended" >&2; exit 1; }; '
+            + 'tmux setw -t "$W" automatic-rename off 2>/dev/null; '
+            + 'tmux rename-window -t "$W" ' + sessShqStrict(name) + ' 2>/dev/null';
   const res = await fetch('/api/exec', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -4955,30 +4958,42 @@ async function sendSessionText(raw, scope) {
 
   // Load the text into one temporary tmux buffer and paste it to every target.
   // This handles multiline/Unicode notes and avoids duplicating a long payload
-  // once per session in the /api/exec command.
+  // once per session in the /api/exec command. The command prints how many
+  // sessions got the text: one may have ended since the list was loaded.
   const buffer = 'webterminal-' + Date.now() + '-' + Math.floor(Math.random() * 100000);
-  const parts = ['tmux set-buffer -b ' + buffer + ' -- ' + sessShqStrict(text)];
+  const parts = ['n=0', 'tmux set-buffer -b ' + buffer + ' -- ' + sessShqStrict(text)];
   ok.forEach(s => {
-    const t = TMUX_SESSION + ':' + s.slot;
-    parts.push('tmux paste-buffer -b ' + buffer + ' -t ' + t + ' 2>/dev/null');
-    parts.push('tmux send-keys -t ' + t + ' Enter 2>/dev/null');
+    parts.push(tmuxFindWindow(s.slot));
+    parts.push('[ -n "$W" ] && tmux paste-buffer -b ' + buffer + ' -t "$W" 2>/dev/null'
+             + ' && tmux send-keys -t "$W" Enter 2>/dev/null && n=$((n+1))');
   });
   parts.push('tmux delete-buffer -b ' + buffer + ' 2>/dev/null');
+  parts.push('echo "$n"');
+  let sent = 0;
   try {
     const res = await fetch('/api/exec', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ command: parts.join('; ') + '; true' })
+      body: JSON.stringify({ command: parts.join('; ') })
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json().catch(() => ({}));
+    sent = parseInt(data.stdout, 10);
+    if (!Number.isInteger(sent)) throw new Error(data.stderr || 'no reply from tmux');
   } catch (e) {
     showToast('Send failed: ' + (e.message || e), true);
     return false;
   }
+  if (!sent) {
+    showToast('Nothing sent: ' + (ok.length > 1 ? 'those sessions have' : 'that session has') + ' ended', true);
+    return false;
+  }
+  const missed = ok.length - sent;
   const destination = targets.scope === 'active'
     ? 'active tab'
-    : ok.length + ' session' + (ok.length > 1 ? 's' : '');
-  showToast('Sent to ' + destination + (skipped ? ' · ' + skipped + ' remote skipped' : ''));
+    : sent + ' session' + (sent > 1 ? 's' : '');
+  showToast('Sent to ' + destination + (missed ? ' · ' + missed + ' ended' : '')
+          + (skipped ? ' · ' + skipped + ' remote skipped' : ''));
   return true;
 }
 

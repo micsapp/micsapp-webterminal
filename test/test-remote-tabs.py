@@ -330,11 +330,21 @@ class RemoteTabTests(unittest.TestCase):
         for source in (clear, body("function removeTab(id) {")):
             self.assertNotIn("closeTab(", source)
             self.assertNotIn("killTabWindow(", source)
-        # "-t main:5" falls back to window names when slot 5 is gone.
-        self.assertNotIn("tmux kill-window -t ' + TMUX_SESSION", auth.APP_HTML)
         # A failed request must not read as an empty list, or every tab would
         # look ended.
         self.assertIn("if (!res.ok ||", body("async function fetchSessions() {"))
+
+    def test_spa_targets_tmux_windows_by_exact_slot(self):
+        # "-t main:5" falls back to window names when slot 5 is gone, so kill,
+        # rename and send must look the window id up first.
+        self.assertNotIn("TMUX_SESSION + ':'", auth.APP_HTML)
+        for signature in (
+            "function killTabWindow(slot) {",
+            "async function syncWindowName(slot, name, refreshOpenManager) {",
+            "async function sendSessionText(raw, scope) {",
+        ):
+            source = auth.APP_HTML.split(signature, 1)[1].split("\n}\n", 1)[0]
+            self.assertIn("tmuxFindWindow(", source)
 
     def test_installer_contains_session_name_sync_contract(self):
         installer = pathlib.Path(auth.__file__).with_name("cf_tunnel_install.sh").read_text(encoding="utf-8")
