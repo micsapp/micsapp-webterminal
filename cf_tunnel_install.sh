@@ -3975,8 +3975,9 @@ __PWA_HEAD__
   <div class="fp-modal" style="max-width:560px;height:auto;max-height:80vh">
     <div class="fp-modal-header">
       <span class="fp-modal-title">&#9776; Sessions</span>
-      <button class="fp-btn" id="tileSelectedBtn" onclick="tileSelectedSessions()" title="Tile checked sessions evenly into a grid" disabled>&#9707; Tile selected</button>
-      <button class="fp-btn" onclick="tileAllSessions()" title="Tile all sessions evenly into a grid">&#9707; Tile all</button>
+      <button class="fp-btn sess-head-action" id="tileSelectedBtn" onclick="tileSelectedSessions()" title="Tile checked sessions evenly into a grid" disabled>&#9707; Tile selected</button>
+      <button class="fp-btn sess-head-action" onclick="tileAllSessions()" title="Tile all sessions evenly into a grid">&#9707; Tile all</button>
+      <button class="fp-btn sess-head-action" id="clearEndedTabsBtn" onclick="clearEndedTabs()" title="Close tabs here whose session is no longer in the list">Clear ended tabs</button>
       <button class="fp-btn" onclick="openSessions()" title="Refresh">&#8635;</button>
       <button class="fp-btn" onclick="closeSessions()">&#10005;</button>
     </div>
@@ -4104,6 +4105,10 @@ __PWA_HEAD__
     }
   }
   @media (max-width:600px) {
+    /* Title, refresh and close on the first row; the actions below them. */
+    #sessionsModal .fp-modal-header { flex-wrap:wrap; }
+    #sessionsModal .fp-modal-title { flex:1 0 calc(100% - 90px); }
+    .sess-head-action { order:1; flex:1 0 auto; }
     .session-send-row { flex-wrap:wrap; }
     .session-send-input-wrap { flex-basis:100%; }
     .session-send-row > .fp-btn { flex:1; }
@@ -5052,7 +5057,7 @@ function addTab(slot, name) {
   // as an event handler where the first arg would be an Event.)
   const useSlot = Number.isInteger(slot) ? slot : nextTabWindowSlot();
   if (Number.isInteger(slot) && slot >= nextWindowSlot) nextWindowSlot = slot + 1;
-  const tab = { id, name: (typeof name === 'string' && name) ? name : ('Shell ' + tabCounter), windowSlot: useSlot };
+  const tab = { id, name: (typeof name === 'string' && name) ? name : ('Shell ' + tabCounter), windowSlot: useSlot, openedAt: Date.now() };
   tabs.push(tab);
   const iframe = document.createElement('iframe');
   iframe.id = 'frame-' + id;
@@ -5120,18 +5125,33 @@ function addDesktopTab() {
 // deletions from a client's tab list (that wiped other devices' sessions), so a
 // closed tab must close its own window directly. Shell tabs only — desktop tabs
 // are VNC and have no tmux window.
+//
+// The window is killed by id, found by its exact index. "-t main:5" is not
+// exact: when slot 5 is already gone, tmux falls back to window names and
+// would kill one called "5foo".
 function killTabWindow(slot) {
   if (!Number.isInteger(slot)) return;
+  const cmd = 'W=$(tmux list-windows -t ' + TMUX_SESSION + " -F '#{window_index} #{window_id}' 2>/dev/null | sed -n 's/^" + slot + " //p'); "
+            + '[ -z "$W" ] || tmux kill-window -t "$W" 2>/dev/null || true';
   fetch('/api/exec', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ command: 'tmux kill-window -t ' + TMUX_SESSION + ':' + slot + ' 2>/dev/null || true' })
+    body: JSON.stringify({ command: cmd })
   }).catch(() => {});
 }
 
 function closeTab(id, e) {
   if (e) e.stopPropagation();
-  if (tabs.length <= 1) return;
+  const closing = removeTab(id);
+  if (closing && isTerminalTab(closing) && Number.isInteger(closing.windowSlot)) {
+    killTabWindow(closing.windowSlot);
+  }
+}
+
+// Take a tab off this device only; its tmux window, if any, is left alone.
+// Returns the removed tab, or null when it is the last one (always kept).
+function removeTab(id) {
+  if (tabs.length <= 1) return null;
   // If this tab is in a split pane, remove that pane first
   if (isSplitActive() && findPaneNode(splitRoot, id)) {
     closeSplitPane(id);
@@ -5147,9 +5167,7 @@ function closeTab(id, e) {
   }
   renderTabs();
   saveTabs();
-  if (isTerminalTab(closing) && Number.isInteger(closing.windowSlot)) {
-    killTabWindow(closing.windowSlot);
-  }
+  return closing;
 }
 
 function switchTab(id) {
@@ -5561,6 +5579,9 @@ async function fetchSessions() {
     body: JSON.stringify({ command: "tmux list-windows -t " + TMUX_SESSION + " -F '" + fmt + "' 2>/dev/null" + '; echo "~$(pwd -P)"' })
   });
   const data = await res.json().catch(() => ({}));
+  // A failed request must not look like "no sessions": callers would treat
+  // every open tab as ended. The home line is printed even without tmux.
+  if (!res.ok || !/^~/m.test(data.stdout || '')) throw new Error(data.error || ('HTTP ' + res.status));
   // tmux 3.4 prints "$" in option values as "\\$".
   const optText = v => String(v || '').split('\\\\$').join('$');
   const out = [];
@@ -5637,6 +5658,7 @@ function renderSessionList(sessions) {
   // Fresh folder/command data: bring the tab labels up to date as well.
   applyTabMeta(sessions);
   sessLast = sessions;
+  updateClearEndedBtn(sessions);
   if (!sessions.length) {
     body.innerHTML = '<div style="color:#9a9abf;padding:16px">No live sessions found.</div>';
     sessSelected.clear();
@@ -5692,6 +5714,51 @@ function renderSessionList(sessions) {
     body.appendChild(row);
   });
   updateTileSelectedBtn();
+}
+
+// --- Clear ended tabs --------------------------------------------------------
+// A tab outlives its tmux window when the shell exits or another device kills
+// the session: tmux then shows some other window in it. Desktop and remote-web
+// tabs never have a window, so they are never "ended".
+// A tab that just opened is skipped until its iframe has had time to attach
+// and create the window.
+const TAB_ATTACH_GRACE_MS = 5000;
+
+function endedTabs(sessions) {
+  const live = new Set(sessions.map(s => s.slot));
+  const now = Date.now();
+  return tabs.filter(t => isTerminalTab(t) && Number.isInteger(t.windowSlot) && !live.has(t.windowSlot)
+                       && now - (t.openedAt || 0) >= TAB_ATTACH_GRACE_MS);
+}
+
+function updateClearEndedBtn(sessions) {
+  const btn = document.getElementById('clearEndedTabsBtn');
+  if (!btn) return;
+  const ended = endedTabs(sessions);
+  btn.textContent = 'Clear ended tabs' + (ended.length ? ' (' + ended.length + ')' : '');
+  btn.title = ['Close tabs here whose session is no longer in the list']
+    .concat(ended.map(t => '- ' + tabDisplayName(t))).join('\\n');
+}
+
+// No confirmation: the sessions are already gone, and no window is killed.
+async function clearEndedTabs() {
+  let sessions;
+  try { sessions = await fetchSessions(); }
+  catch (e) { showToast('Failed to load sessions', true); return; }
+  const ended = endedTabs(sessions);
+  if (ended.length && ended.length === tabs.length) {
+    // Every tab ended, and one must stay open: attach a live session, or start
+    // a shell. Slot 0 is the window a new tmux server creates.
+    if (sessions.length) addTab(sessions[0].slot, sessions[0].name);
+    else addTab(0);
+  }
+  ended.forEach(t => removeTab(t.id));
+  renderSessionList(sessions);
+  if (!sessions.length) {
+    setTimeout(async () => { try { renderSessionList(await fetchSessions()); } catch (e) {} }, 1500);
+  }
+  showToast(ended.length ? 'Cleared ' + ended.length + ' ended tab' + (ended.length > 1 ? 's' : '')
+                         : 'No ended tabs to clear');
 }
 
 function openSessionSlot(slot, name) {
@@ -7640,6 +7707,8 @@ async function init() {
       if (t.type !== 'desktop' && t.type !== 'web') {
         const slot = Number.isInteger(t.windowSlot) && t.windowSlot >= 0 ? t.windowSlot : idx;
         tabObj.windowSlot = slot;
+        // Frames load one by one below (300ms apart).
+        tabObj.openedAt = Date.now() + idx * 300;
         nextWindowSlot = Math.max(nextWindowSlot, slot + 1);
         const live = initialBySlot.get(slot);
         if (live && !live.autoRename && live.name) tabObj.name = live.name;

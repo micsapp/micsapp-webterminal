@@ -315,8 +315,26 @@ class RemoteTabTests(unittest.TestCase):
         self.assertIn("#{automatic-rename}", auth.APP_HTML)
         self.assertIn("function reconcileSessionNames(sessions)", auth.APP_HTML)
         self.assertIn("if (live && !live.autoRename && live.name) tabObj.name = live.name", auth.APP_HTML)
-        self.assertIn("reconcileSessionNames(sessions);\n  sessLast = sessions;", auth.APP_HTML)
+        render = auth.APP_HTML.split("function renderSessionList(sessions) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(render.index("reconcileSessionNames(sessions);"), render.index("sessLast = sessions;"))
         self.assertIn("data.exit_code !== 0", auth.APP_HTML)
+
+    def test_clear_ended_tabs_never_kills_windows(self):
+        self.assertIn('onclick="clearEndedTabs()"', auth.APP_HTML)
+
+        def body(signature):
+            return auth.APP_HTML.split(signature, 1)[1].split("\n}\n", 1)[0]
+
+        clear = body("async function clearEndedTabs() {")
+        self.assertIn("removeTab(t.id)", clear)
+        for source in (clear, body("function removeTab(id) {")):
+            self.assertNotIn("closeTab(", source)
+            self.assertNotIn("killTabWindow(", source)
+        # "-t main:5" falls back to window names when slot 5 is gone.
+        self.assertNotIn("tmux kill-window -t ' + TMUX_SESSION", auth.APP_HTML)
+        # A failed request must not read as an empty list, or every tab would
+        # look ended.
+        self.assertIn("if (!res.ok ||", body("async function fetchSessions() {"))
 
     def test_installer_contains_session_name_sync_contract(self):
         installer = pathlib.Path(auth.__file__).with_name("cf_tunnel_install.sh").read_text(encoding="utf-8")

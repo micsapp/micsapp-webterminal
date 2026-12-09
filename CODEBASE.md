@@ -353,6 +353,7 @@ discovery and terminal delivery use `/api/exec`; persistent notes use `/api/note
 | `renderSessionList(sessions)` | Build rows; caches the list in `sessLast` |
 | `openSessionSlot(slot,name)` | Attach a session as a tab here (or focus the existing tab) |
 | `killSession(slot,name)` | `tmux kill-window` — removes it on every device |
+| `clearEndedTabs()` | Close this device's tabs whose tmux window is gone (`endedTabs()`); never kills a window |
 | `syncWindowName(slot,name)` | Renames the tmux window so tab names match everywhere |
 | `tileSessions(slotFilter)` | Attach + lay sessions out in a grid of split panes |
 | `sendSessionText(text,scope)` / `sendToSessions(scope)` | Send to active (default), selected, or all sessions |
