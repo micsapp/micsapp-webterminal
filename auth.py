@@ -119,6 +119,25 @@ PORT = int(os.environ.get("AUTH_PORT", "7682"))
 # co-located webterminals on the same host/user (e.g. a Dockerized one that
 # SSHes into this host) don't share and clobber each other's windows.
 TMUX_SESSION = os.environ.get("TMUX_SESSION", "main")
+# bash PS0 hook for terminal windows. Just before each interactive command runs,
+# it stores the command line (as typed, taken from history) on the tmux window
+# as @webterminal_cmd. The SPA labels each tab with that command and the pane's
+# folder. Commands that history skips (e.g. a leading space with
+# HISTCONTROL=ignorespace) are never recorded. Rules for this string:
+# - No backslashes and no "!": bash expands PS0 like a prompt first.
+# - Cut at the first control character so the value stays on one
+#   tab-separated list-windows line.
+# - Drop trailing ";" and spaces: tmux reads an argument ending in ";" as a
+#   command separator.
+# Shells other than bash, or a PS0 set in the user's rc files, simply go
+# without; the tab then falls back to the pane's running program.
+TAB_CMD_HOOK = (
+    '$(c=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null);'
+    ' c=${c#"${c%%[^[:space:]]*}"}; c=${c#"${c%%[^0-9]*}"}; c=${c:2};'
+    ' c=${c%%[[:cntrl:]]*}; c=${c:0:200}; c=${c%"${c##*[^;[:space:]]}"};'
+    ' [ -n "${TMUX_PANE:-}" ] && [ -n "$c" ] &&'
+    ' command tmux set-window-option -q -t "$TMUX_PANE" @webterminal_cmd "$c" >/dev/null 2>&1)'
+)
 ACCESS_LOG_ENABLED = env_bool("ACCESS_LOG_ENABLED", False)
 COOKIE_NAME = os.environ.get("SESSION_COOKIE_NAME", "__Host-ttyd_session")
 COOKIE_SECURE = env_bool("COOKIE_SECURE", True)
@@ -1683,6 +1702,20 @@ __PWA_HEAD__
     transition: all 0.15s;
   }
   .tab .tab-close:hover { background: rgba(233,69,96,0.3); color: #e94560; }
+  /* Inactive tabs cut long labels with "..."; their tooltip has the full
+     text. The active tab shows its whole label, capped only so one huge
+     command cannot push every other tab out of reach. */
+  .tab .tab-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 160px;
+  }
+  .tab.active .tab-label { max-width: 70vw; }
+  @media (max-width: 600px) {
+    .tab .tab-label { max-width: 110px; }
+    .tab.active .tab-label { max-width: 70vw; }
+  }
   .tab-add {
     display: flex;
     align-items: center;
@@ -3612,7 +3645,8 @@ function renderSplitLayout() {
     const t = tabs.find(t => t.id === p.tabId);
     const label = document.createElement('div');
     label.className = 'split-pane-label';
-    label.textContent = t ? t.name : p.tabId;
+    label.dataset.tabId = p.tabId;
+    label.textContent = t ? tabDisplayName(t) : p.tabId;
     label.style.position = 'absolute';
     label.style.left = 'calc(' + p.rect.left + '% + 8px)';
     label.style.top = 'calc(' + p.rect.top + '% + 4px)';
@@ -4150,6 +4184,8 @@ function addTab(slot, name) {
   }
   renderTabs();
   saveTabs();
+  // The tmux window appears once the iframe attaches; label it then.
+  scheduleTabMetaRefresh(1500);
 }
 
 function buildDesktopUrl(wsPort) {
@@ -4266,6 +4302,7 @@ function switchTab(id) {
     document.querySelectorAll('#tabBar .tab').forEach(el => {
       el.classList.toggle('active', el.dataset.tabId === id);
     });
+    revealActiveTab();
     return;
   }
   getAllIframes().forEach(f => f.classList.remove('active'));
@@ -4282,6 +4319,19 @@ function switchTab(id) {
   document.querySelectorAll('#tabBar .tab').forEach(el => {
     el.classList.toggle('active', el.dataset.tabId === id);
   });
+  revealActiveTab();
+}
+
+// The active tab widens to show its whole label, which can push it past the
+// edge of the tab bar: scroll the bar (only the bar) to bring it back.
+function revealActiveTab() {
+  const bar = document.getElementById('tabBar');
+  const el = bar && bar.querySelector('.tab.active');
+  if (!el) return;
+  const b = bar.getBoundingClientRect();
+  const r = el.getBoundingClientRect();
+  if (r.left < b.left) bar.scrollLeft -= b.left - r.left;
+  else if (r.right > b.right) bar.scrollLeft += Math.min(r.right - b.right, r.left - b.left);
 }
 
 function renderTabs() {
@@ -4302,7 +4352,8 @@ function renderTabs() {
 
     const label = document.createElement('span');
     label.className = 'tab-label';
-    label.textContent = t.name;
+    label.textContent = tabDisplayName(t);
+    tab.title = tabTooltip(t);
     tab.appendChild(label);
 
     if (tabs.length > 1) {
@@ -4314,21 +4365,28 @@ function renderTabs() {
     }
     bar.appendChild(tab);
   });
+  revealActiveTab();
 }
 
 function startRename(id, labelEl) {
   const t = tabs.find(t => t.id === id);
   if (!t) return;
   const oldName = t.name;
+  const autoLabel = tabHasAutoLabel(t);
   const input = document.createElement('input');
   input.type = 'text';
-  input.value = t.name;
+  // A tab labelled from its folder and command starts empty: typing a name
+  // replaces the label, leaving it empty keeps it.
+  input.value = autoLabel ? '' : t.name;
+  input.placeholder = tabDisplayName(t);
   input.style.cssText = 'background:#0f3460;border:1px solid #e94560;color:#e2e2e2;font-size:12px;padding:1px 4px;border-radius:3px;width:80px;outline:none;';
   let done = false;
   const finish = () => {
     if (done) return;
     done = true;
-    const val = input.value.trim();
+    let val = input.value.trim();
+    // Clearing a typed name brings back the folder + command label.
+    if (!val && isTerminalTab(t) && !t.serverId) val = autoLabel ? oldName : defaultTabName(t);
     if (val) {
       t.name = val;
       if (isTerminalTab(t) && val !== oldName) {
@@ -4369,6 +4427,152 @@ function renameTab(id, name) {
   const t = tabs.find(t => t.id === id);
   if (t) { t.name = name; renderTabs(); }
 }
+
+// --- Tab labels: current folder + latest command ---------------------------
+// A local terminal tab that still has its default "Shell N" name is labelled
+// "<folder>: <latest command>". Both come from tmux: the folder of the
+// window's active pane, and the command line the bash PS0 hook (TAB_CMD_HOOK
+// in auth.py) stored when that command started. Without the hook (zsh, or a
+// window opened before the hook existed), a running program other than the
+// idle shell stands in for the command. A name the user typed always wins.
+// Remote SSH tabs keep their server name: the local tmux pane only sees ssh.
+const DEFAULT_TAB_NAME_RE = /^Shell \\d+$/;
+const IDLE_SHELL_RE = /^-?(?:bash|zsh|sh|dash|fish|ksh|tcsh|csh)$/;
+// Each poll is an /api/exec (one sudo per call), so the background poll is
+// slow. Pressing Enter in a terminal refreshes within half a second, and
+// that hook is attached by a cheap local scan that makes no request.
+const TAB_META_POLL_MS = 15000;
+const TAB_HOOK_SCAN_MS = 2000;
+let tabMetaHome = '';
+let tabMetaInFlight = false;
+let tabMetaPending = false;
+let tabMetaSoonTimer = null;
+
+function defaultTabName(t) {
+  return 'Shell ' + (parseInt(String(t.id).replace(/^tab-/, ''), 10) || 1);
+}
+
+function tabHasAutoLabel(t) {
+  return isTerminalTab(t) && !t.serverId && DEFAULT_TAB_NAME_RE.test(t.name || '');
+}
+
+function tabFolderName(path) {
+  if (!path) return '';
+  if (tabMetaHome && path === tabMetaHome) return '~';
+  const parts = path.split('/').filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : '/';
+}
+
+function tabAutoLabel(t) {
+  const dir = tabFolderName(t.cwd);
+  let cmd = t.lastCmd || '';
+  if (!cmd && t.curCmd && !IDLE_SHELL_RE.test(t.curCmd)) cmd = t.curCmd;
+  if (dir && cmd) return dir + ': ' + cmd;
+  return dir || cmd;
+}
+
+function tabDisplayName(t) {
+  if (!t) return '';
+  return (tabHasAutoLabel(t) && tabAutoLabel(t)) || t.name;
+}
+
+// Tooltip: the full label, the folder + command label when a typed name
+// hides it, and the full path of the folder.
+function tabTooltip(t) {
+  const lines = [tabDisplayName(t)];
+  if (isTerminalTab(t) && !t.serverId) {
+    const auto = tabAutoLabel(t);
+    if (auto && lines.indexOf(auto) === -1) lines.push(auto);
+    if (t.cwd && tabFolderName(t.cwd) !== t.cwd) lines.push(t.cwd);
+  }
+  return lines.join('\\n');
+}
+
+// Refresh labels in place: rebuilding the tab bar would throw away a rename
+// that is being typed.
+function updateTabLabels() {
+  let activeResized = false;
+  document.querySelectorAll('#tabBar .tab').forEach(el => {
+    const t = tabs.find(x => x.id === el.dataset.tabId);
+    const label = el.querySelector('.tab-label');
+    if (!t || !label) return;
+    const text = tabDisplayName(t);
+    if (label.textContent !== text) {
+      label.textContent = text;
+      if (t.id === activeTabId) activeResized = true;
+    }
+    const tip = tabTooltip(t);
+    if (el.title !== tip) el.title = tip;
+  });
+  document.querySelectorAll('.split-pane-label[data-tab-id]').forEach(el => {
+    const t = tabs.find(x => x.id === el.dataset.tabId);
+    if (t && el.textContent !== tabDisplayName(t)) el.textContent = tabDisplayName(t);
+  });
+  if (activeResized) revealActiveTab();
+  updateDocumentTitle();
+}
+
+function applyTabMeta(sessions) {
+  const bySlot = new Map(sessions.map(s => [s.slot, s]));
+  let changed = false;
+  tabs.forEach(t => {
+    if (!isTerminalTab(t) || t.serverId || !Number.isInteger(t.windowSlot)) return;
+    const s = bySlot.get(t.windowSlot);
+    if (!s || s.serverId) return;
+    if (t.cwd !== s.path || t.lastCmd !== s.lastCmd || t.curCmd !== s.cmd) {
+      t.cwd = s.path;
+      t.lastCmd = s.lastCmd;
+      t.curCmd = s.cmd;
+      changed = true;
+    }
+  });
+  if (changed) updateTabLabels();
+  return changed;
+}
+
+async function refreshTabMeta() {
+  if (document.hidden) return;
+  if (!tabs.some(t => isTerminalTab(t) && !t.serverId)) return;
+  if (tabMetaInFlight) { tabMetaPending = true; return; }
+  tabMetaInFlight = true;
+  try {
+    applyTabMeta(await fetchSessions());
+  } catch (e) {
+  } finally {
+    tabMetaInFlight = false;
+    if (tabMetaPending) { tabMetaPending = false; scheduleTabMetaRefresh(200); }
+  }
+}
+
+function scheduleTabMetaRefresh(delay) {
+  clearTimeout(tabMetaSoonTimer);
+  tabMetaSoonTimer = setTimeout(refreshTabMeta, delay);
+}
+
+// Refresh soon after Enter in a terminal, so a new command or a `cd` shows
+// in the tab without waiting for the next poll.
+function hookTermFramesForTabMeta() {
+  if (document.hidden) return;
+  tabs.forEach(t => {
+    if (!isTerminalTab(t) || t.serverId) return;
+    const f = document.getElementById('frame-' + t.id);
+    // A lazy frame has not loaded ttyd yet: nothing to hook.
+    if (!f || f.dataset.lazySrc) return;
+    let term = null;
+    try { term = f.contentWindow ? findTerminalObject(f.contentWindow) : null; } catch (e) { return; }
+    if (!term || term.__wtTabMetaHooked || typeof term.onData !== 'function') return;
+    term.__wtTabMetaHooked = true;
+    try {
+      term.onData(d => { if (typeof d === 'string' && d.indexOf('\\r') !== -1) scheduleTabMetaRefresh(400); });
+    } catch (e) {}
+  });
+}
+
+setInterval(refreshTabMeta, TAB_META_POLL_MS);
+setInterval(hookTermFramesForTabMeta, TAB_HOOK_SCAN_MS);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) scheduleTabMetaRefresh(150);
+});
 
 // --- Session picker: list/open/rename/kill tmux windows across devices ---
 // Every terminal "session" is a tmux window under the shared `main` session for
@@ -4450,22 +4654,28 @@ function sessFmtAgo(epoch) {
 }
 
 async function fetchSessions() {
-  const fmt = '#{window_index}\\t#{window_name}\\t#{pane_current_command}\\t#{window_activity}\\t#{window_panes}\\t#{@webterminal_server_id}\\t#{automatic-rename}';
+  const fmt = '#{window_index}\\t#{window_name}\\t#{pane_current_command}\\t#{window_activity}\\t#{window_panes}\\t#{@webterminal_server_id}\\t#{automatic-rename}\\t#{pane_current_path}\\t#{@webterminal_cmd}';
+  // The trailing "~<dir>" line is the user's home (/api/exec runs there), so
+  // tab labels can show it as "~".
   const res = await fetch('/api/exec', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ command: "tmux list-windows -t " + TMUX_SESSION + " -F '" + fmt + "' 2>/dev/null" })
+    body: JSON.stringify({ command: "tmux list-windows -t " + TMUX_SESSION + " -F '" + fmt + "' 2>/dev/null" + '; echo "~$(pwd -P)"' })
   });
   const data = await res.json().catch(() => ({}));
+  // tmux 3.4 prints "$" in option values as "\\$".
+  const optText = v => String(v || '').split('\\\\$').join('$');
   const out = [];
   (data.stdout || '').split('\\n').forEach(line => {
     if (!line.trim()) return;
+    if (line.charAt(0) === '~') { tabMetaHome = line.slice(1); return; }
     const p = line.split('\\t');
     const slot = parseInt(p[0], 10);
     if (!Number.isInteger(slot)) return;
     out.push({ slot: slot, name: p[1] || ('Shell ' + slot), cmd: p[2] || '', activity: p[3] || '',
                panes: p[4] || '1', serverId: (p[5] || '').trim(),
-               autoRename: p[6] === '1' || p[6] === 'on' });
+               autoRename: p[6] === '1' || p[6] === 'on',
+               path: optText(p[7]), lastCmd: optText(p[8]).trim() });
   });
   out.sort((a, b) => a.slot - b.slot);
   return out;
@@ -5339,7 +5549,7 @@ function updateDocumentTitle() {
   } catch(e) {}
   if (!tpl) tpl = DEFAULT_TITLE_TEMPLATE;
   const active = tabs.find(t => t.id === activeTabId);
-  const tabName = active ? active.name : '';
+  const tabName = active ? tabDisplayName(active) : '';
   const title = tpl
     .replace(/\\{tab\\}/g, tabName)
     .replace(/\\{user\\}/g, APP_USERNAME || '')
@@ -6540,6 +6750,7 @@ async function init() {
       tabs.push(tabObj);
     });
     reconcileSessionNames(initialSessions);
+    applyTabMeta(initialSessions);
     renderTabs();
     switchTab(tabs[0].id);
     // Clear stale split state — tab IDs are regenerated on reload so
@@ -8341,10 +8552,15 @@ def spawn_user_ttyd(username, password):
         # don't share/clobber each other's windows. Set it once as shell var $S.
         tmux_cmd = (
             f'S={shlex.quote(TMUX_SESSION)};'
+            # Exported before the server can start so a brand-new tmux server
+            # (and its first window) inherits it; set-environment below covers
+            # a server that is already running. Only new windows pick it up.
+            f' export PS0={shlex.quote(TAB_CMD_HOOK)};'
             # Keep terminal startup independent from tab-name synchronization.
             # A failed name operation must never prevent ttyd from attaching.
             # Names are reconciled through /api/exec after the window is live.
             r' tmux has-session -t "$S" 2>/dev/null || exec tmux new-session -s "$S" \; set -g mouse on \; set -g history-limit 10000 \; set -s set-clipboard on \; setw -g aggressive-resize on;'
+            r' tmux set-environment -g PS0 "$PS0" 2>/dev/null;'
             r' tmux set -g mouse on 2>/dev/null; tmux set -g history-limit 10000 2>/dev/null; tmux set -s set-clipboard on 2>/dev/null; tmux set -g set-clipboard on 2>/dev/null; tmux setw -g aggressive-resize on 2>/dev/null;'
             r' RAW="$1"; case "$RAW" in *:*) SLOT="${RAW%%:*}"; ACTIVE="${RAW#*:}" ;; *) SLOT="$RAW"; ACTIVE="" ;; esac;'
             r' case "$SLOT" in (""|*[!0-9]*) SLOT=0 ;; esac;'
