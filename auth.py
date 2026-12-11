@@ -345,6 +345,8 @@ def authenticate(username, password):
         result = subprocess.run(
             [SSHPASS_BIN, "-p", password, SSH_BIN,
              "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=/dev/null",
+             "-o", "LogLevel=ERROR",
              "-o", "ConnectTimeout=5",
              "-o", "PreferredAuthentications=password",
              "-o", "PubkeyAuthentication=no",
@@ -8688,6 +8690,8 @@ def spawn_user_ttyd(username, password):
         proc = subprocess.Popen(
             [SSHPASS_BIN, "-p", password, SSH_BIN,
              "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=/dev/null",
+             "-o", "LogLevel=ERROR",
              "-o", "ConnectTimeout=5",
              "-o", "PreferredAuthentications=password",
              "-o", "PubkeyAuthentication=no",
@@ -8750,6 +8754,8 @@ def spawn_user_vnc(username, password):
         vnc_proc = subprocess.Popen(
             [SSHPASS_BIN, "-p", password, SSH_BIN,
              "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=/dev/null",
+             "-o", "LogLevel=ERROR",
              "-o", "ConnectTimeout=5",
              "-o", "PreferredAuthentications=password",
              "-o", "PubkeyAuthentication=no",
@@ -8996,6 +9002,8 @@ def run_as_user(username, python_script, timeout=10):
         result = subprocess.run(
             [SSHPASS_BIN, "-p", password, SSH_BIN,
              "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=/dev/null",
+             "-o", "LogLevel=ERROR",
              "-o", "PubkeyAuthentication=no",
              "-o", "ConnectTimeout=5",
              f"{username}@127.0.0.1", "python3", "-"],
@@ -9550,6 +9558,8 @@ except Exception as ex:
             command = [
                 SSHPASS_BIN, "-p", password, SSH_BIN,
                 "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "LogLevel=ERROR",
                 "-o", "PubkeyAuthentication=no",
                 "-o", "ConnectTimeout=5",
                 f"{username}@127.0.0.1", "python3", "-",

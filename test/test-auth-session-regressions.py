@@ -74,6 +74,12 @@ class AuthSessionRegressionTests(unittest.TestCase):
         self.assertIn('VOICE_TRANSCRIPTION_MODEL", "base"', source)
         self.assertIn("target=preload_voice_transcription_model", source)
 
+    def test_localhost_ssh_ignores_known_hosts(self):
+        source = AUTH_PY.read_text(encoding="utf-8")
+
+        self.assertEqual(source.count('"StrictHostKeyChecking=no"'), 5)
+        self.assertEqual(source.count('"UserKnownHostsFile=/dev/null"'), 5)
+
 
 if __name__ == "__main__":
     unittest.main()
