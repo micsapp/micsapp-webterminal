@@ -120,7 +120,9 @@ Tabs are backed by tmux grouped sessions. Closing a tab detaches the tmux client
 
 ## Split Panes
 
-Split the terminal view to see two sessions side by side.
+On desktop (1024 pixels wide or more), drag a tab into the terminal area with the mouse. Move toward the left, right, top, or bottom of a pane. The blue preview shows where the tab will land. Release to split, or press **Esc** to cancel.
+
+Drag a tab that's already visible onto another pane to move it. If you have only one tab, dropping it opens a new shell alongside it. When space is tight, the preview switches to the direction that fits.
 
 ![Split Panes](images/split-panes.png)
 

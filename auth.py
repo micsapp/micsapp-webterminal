@@ -1686,6 +1686,34 @@ __PWA_HEAD__
     flex-shrink: 0;
   }
   .tab:hover { color: #b0b0d0; background: rgba(255,255,255,0.03); }
+  @media (min-width: 1024px) and (any-pointer: fine) {
+    .tab { cursor: grab; -webkit-user-select: none; user-select: none; }
+    .tab .tab-close { cursor: pointer; }
+  }
+  body.tab-splitting, body.tab-splitting * { cursor: grabbing !important; user-select: none; }
+  body.tab-splitting iframe { pointer-events: none; }
+  .tab.dragging { color: #fff; background: #234469; }
+  .tab-split-preview {
+    position: absolute;
+    z-index: 6;
+    pointer-events: none;
+    display: grid;
+    place-items: center;
+    background: rgba(64, 144, 255, 0.19);
+    box-shadow: inset 0 0 0 2px #74b8ff;
+    border-radius: 6px;
+  }
+  .tab-split-preview[hidden] { display: none; }
+  .tab-split-preview span {
+    padding: 8px 14px;
+    border: 1px solid #609de0;
+    border-radius: 7px;
+    background: #132a49;
+    color: #eff7ff;
+    box-shadow: 0 3px 12px rgba(0,0,0,0.3);
+    font-size: 13px;
+    font-weight: 600;
+  }
   .tab.active {
     color: #e2e2e2;
     border-bottom-color: #e94560;
@@ -3336,13 +3364,12 @@ function findPaneNode(node, tabId) {
   return findPaneNode(node.children[0], tabId) || findPaneNode(node.children[1], tabId);
 }
 
-function findParent(node, target, parent) {
-  if (!node) return null;
-  if (node === target) return parent;
-  if (node.type === 'split') {
-    return findParent(node.children[0], target, node) || findParent(node.children[1], target, node);
-  }
-  return null;
+// Build a proposed layout without changing the live one. Removing a leaf
+// promotes its sibling so a moved tab never occupies two panes.
+function replaceSplitPane(node, tabId, replacement) {
+  if (node.type === 'pane') return node.tabId === tabId ? replacement : node;
+  const [a, b] = node.children.map(child => replaceSplitPane(child, tabId, replacement));
+  return a && b ? { ...node, children: [a, b] } : a || b;
 }
 
 function splitDirection(dir) {
@@ -3387,28 +3414,10 @@ function splitDirection(dir) {
   let freeTab = tabs.find(t => !panesInUse.has(t.id));
   if (!freeTab) { addTab(); freeTab = tabs[tabs.length - 1]; }
 
-  // Find the pane node and replace it with a split
-  (function replacePaneWithSplit(node, parent) {
-    if (node.type === 'pane' && node.tabId === focusId) {
-      const newSplit = {
-        type: 'split', direction: dir, ratio: 0.5,
-        children: [
-          { type: 'pane', tabId: focusId },
-          { type: 'pane', tabId: freeTab.id },
-        ]
-      };
-      if (!parent) { splitRoot = newSplit; }
-      else {
-        const idx = parent.children.indexOf(node);
-        parent.children[idx] = newSplit;
-      }
-      return true;
-    }
-    if (node.type === 'split') {
-      return replacePaneWithSplit(node.children[0], node) || replacePaneWithSplit(node.children[1], node);
-    }
-    return false;
-  })(splitRoot, null);
+  splitRoot = replaceSplitPane(splitRoot, focusId, {
+    type: 'split', direction: dir, ratio: 0.5,
+    children: [{ type: 'pane', tabId: focusId }, { type: 'pane', tabId: freeTab.id }]
+  });
 
   focusedPaneTabId = focusId;
   renderSplitLayout();
@@ -3418,6 +3427,129 @@ function splitDirection(dir) {
 
 function splitRight() { splitDirection('h'); }
 function splitDown() { splitDirection('v'); }
+
+// Hit-test the current layout, then preview the actual result, including
+// any space reclaimed by moving a tab that's already in the split.
+function tabSplitPlan(tabId, clientX, clientY) {
+  const box = document.getElementById('termContainer').getBoundingClientRect();
+  if (!canNest() || !box.width || !box.height || !tabs.some(t => t.id === tabId)) return null;
+  const x = (clientX - box.left) / box.width;
+  const y = (clientY - box.top) / box.height;
+  if (x < 0 || x >= 1 || y < 0 || y >= 1) return null;
+  const full = { left: 0, top: 0, width: 1, height: 1 };
+  let base, targetId, rect;
+  if (isSplitActive()) {
+    const hit = computeSplitRects(splitRoot, full).panes.find(({ rect: r }) =>
+      x >= r.left && x < r.left + r.width && y >= r.top && y < r.top + r.height);
+    if (!hit || hit.tabId === tabId) return null;
+    targetId = hit.tabId;
+    rect = hit.rect;
+    base = replaceSplitPane(splitRoot, tabId, null);
+  } else {
+    // Dragging the active tab leaves its neighbor behind. With only one
+    // tab, defer opening a companion shell until the drop is confirmed.
+    const i = tabs.findIndex(t => t.id === tabId);
+    const neighbor = tabs[i + 1] || tabs[i - 1];
+    targetId = tabId === activeTabId ? (neighbor ? neighbor.id : null) : activeTabId;
+    rect = full;
+    base = { type: 'pane', tabId: targetId };
+  }
+
+  const dx = (x - rect.left) / rect.width - 0.5;
+  const dy = (y - rect.top) / rect.height - 0.5;
+  const available = computeSplitRects(base, full).panes.find(p => p.tabId === targetId).rect;
+  const width = available.width * box.width, height = available.height * box.height;
+  // Prefer the nearest edge. Near the center favor the longer dimension.
+  // Fall back to the other axis if halving would leave a tiny terminal.
+  const minWidth = 240, minHeight = 120;
+  const canH = width >= 2 * minWidth && height >= minHeight;
+  const canV = height >= 2 * minHeight && width >= minWidth;
+  if (!canH && !canV) return null;
+  const center = Math.max(Math.abs(dx), Math.abs(dy)) < 0.18;
+  const horizontal = canH && (!canV || (center ? width >= height : Math.abs(dx) >= Math.abs(dy)));
+  const first = horizontal ? dx < 0 : dy < 0;
+  const side = horizontal ? (first ? 'left' : 'right') : (first ? 'above' : 'below');
+  const moved = { type: 'pane', tabId };
+  const partner = { type: 'pane', tabId: targetId };
+  const tree = replaceSplitPane(base, targetId, {
+    type: 'split', direction: horizontal ? 'h' : 'v', ratio: 0.5,
+    children: first ? [moved, partner] : [partner, moved]
+  });
+  const preview = computeSplitRects(tree, full).panes.find(p => p.tabId === tabId).rect;
+  return { tree, partner, preview, side };
+}
+
+function startTabDrag(event) {
+  const tab = event.currentTarget;
+  delete tab.dataset.dragged;
+  if (!canNest() || event.pointerType !== 'mouse' || event.button !== 0 ||
+      event.ctrlKey || event.target.closest('.tab-close, input')) return;
+  const { pointerId, clientX, clientY } = event;
+  const tabId = tab.dataset.tabId;
+  const controller = new AbortController();
+  const { signal } = controller;
+  let preview = null;
+  // Capture before crossing a terminal iframe, even on a fast first move.
+  if (event.isTrusted) tab.setPointerCapture(pointerId);
+
+  function cancel() {
+    controller.abort();
+    if (tab.hasPointerCapture(pointerId)) tab.releasePointerCapture(pointerId);
+    if (preview) preview.remove();
+    tab.classList.remove('dragging');
+    document.body.classList.remove('tab-splitting');
+  }
+  document.addEventListener('pointermove', e => {
+    if (e.pointerId !== pointerId) return;
+    if (!(e.buttons & 1) || !tab.isConnected) { cancel(); return; }
+    if (!preview) {
+      if (Math.hypot(e.clientX - clientX, e.clientY - clientY) < 6) return;
+      // Captured pointerup can also dispatch a click back to the source tab.
+      tab.dataset.dragged = '1';
+      tab.classList.add('dragging');
+      document.body.classList.add('tab-splitting');
+      preview = document.createElement('div');
+      preview.className = 'tab-split-preview';
+      preview.appendChild(document.createElement('span'));
+      document.getElementById('termContainer').appendChild(preview);
+    }
+    const plan = tabSplitPlan(tabId, e.clientX, e.clientY);
+    preview.hidden = !plan;
+    if (!plan) return;
+    for (const [key, value] of Object.entries(plan.preview)) preview.style[key] = value * 100 + '%';
+    const hint = 'Split ' + plan.side + (plan.partner.tabId ? '' : ' · New shell');
+    if (preview.firstChild.textContent !== hint) preview.firstChild.textContent = hint;
+  }, { signal });
+  document.addEventListener('pointerup', e => {
+    if (e.pointerId !== pointerId) return;
+    const plan = preview && tabSplitPlan(tabId, e.clientX, e.clientY);
+    cancel();
+    if (!plan) return;
+    if (!plan.partner.tabId) {
+      addTab();
+      plan.partner.tabId = tabs[tabs.length - 1].id;
+    }
+    splitRoot = plan.tree;
+    focusSplitPane(tabId);
+    renderSplitLayout();
+    updateDocumentTitle();
+    revealActiveTab();
+    updateSplitButtons();
+    saveSplitState();
+    focusActiveTerminal();
+  }, { signal });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    cancel();
+  }, { capture: true, signal });
+  for (const name of ['pointercancel', 'lostpointercapture']) {
+    document.addEventListener(name, e => { if (e.pointerId === pointerId) cancel(); }, { signal });
+  }
+  window.addEventListener('blur', cancel, { signal });
+  window.addEventListener('resize', cancel, { signal });
+}
 
 // Build a balanced binary split whose leaves all end up the same size along `dir`.
 // Ratio is weighted by leaf count so each pane gets equal share.
@@ -3498,23 +3630,7 @@ function unsplit() {
 
 function closeSplitPane(tabId) {
   if (!isSplitActive()) return;
-  // Remove the pane with tabId, promote its sibling
-  (function removePane(node, parent) {
-    if (node.type !== 'split') return false;
-    for (let i = 0; i < 2; i++) {
-      const child = node.children[i];
-      if (child.type === 'pane' && child.tabId === tabId) {
-        const sibling = node.children[1 - i];
-        if (!parent) { splitRoot = sibling; }
-        else {
-          const idx = parent.children.indexOf(node);
-          parent.children[idx] = sibling;
-        }
-        return true;
-      }
-    }
-    return removePane(node.children[0], node) || removePane(node.children[1], node);
-  })(splitRoot, null);
+  splitRoot = replaceSplitPane(splitRoot, tabId, null);
 
   // If collapsed to single pane
   if (splitRoot && splitRoot.type === 'pane') {
@@ -3549,14 +3665,13 @@ function renderSingleLayout() {
   });
 }
 
-// Compute pane rectangles from split tree (all values in % of container)
+// Compute pane rectangles in the coordinate system of the supplied rectangle.
 function computeSplitRects(node, rect) {
   if (!node) return { panes: [], dividers: [] };
   if (node.type === 'pane') {
     return { panes: [{ tabId: node.tabId, rect: rect }], dividers: [] };
   }
   const isH = node.direction === 'h';
-  const dividerPx = 4; // matches CSS
   // Split into two sub-rects
   const r1 = { ...rect }, r2 = { ...rect };
   if (isH) {
@@ -3571,6 +3686,7 @@ function computeSplitRects(node, rect) {
   const left = computeSplitRects(node.children[0], r1);
   const right = computeSplitRects(node.children[1], r2);
   const divider = {
+    bounds: rect,
     rect: isH
       ? { left: r2.left, top: rect.top, width: 0, height: rect.height }
       : { left: rect.left, top: r2.top, width: rect.width, height: 0 },
@@ -3640,10 +3756,10 @@ function renderSplitLayout() {
     div.style.transition = 'background 0.15s';
     div.addEventListener('mouseenter', () => { div.style.background = '#e94560'; });
     div.addEventListener('mouseleave', () => { if (!div._dragging) div.style.background = '#0f3460'; });
-    div.addEventListener('mousedown', (e) => startDividerDrag(e, d.splitNode, div, container));
+    div.addEventListener('mousedown', (e) => startDividerDrag(e, d, div, container));
     div.addEventListener('touchstart', (e) => {
       e.preventDefault();
-      startDividerDragTouch(e, d.splitNode, div, container);
+      startDividerDragTouch(e, d, div, container);
     }, { passive: false });
     container.appendChild(div);
   });
@@ -3679,12 +3795,20 @@ function focusSplitPane(tabId) {
   });
 }
 
-function startDividerDrag(e, splitNode, dividerEl, container) {
+// The ratio belongs to this pair of panes, which can be nested in a smaller area.
+function dividerSpan(container, divider) {
+  const box = container.getBoundingClientRect();
+  return divider.direction === 'h'
+    ? box.width * divider.bounds.width / 100
+    : box.height * divider.bounds.height / 100;
+}
+
+function startDividerDrag(e, divider, dividerEl, container) {
   e.preventDefault();
+  const { splitNode } = divider;
   const isH = splitNode.direction === 'h';
   const startPos = isH ? e.clientX : e.clientY;
-  const containerRect = container.getBoundingClientRect();
-  const totalSize = isH ? containerRect.width : containerRect.height;
+  const totalSize = dividerSpan(container, divider);
   const startRatio = splitNode.ratio;
   dividerEl._dragging = true;
   dividerEl.style.background = '#e94560';
@@ -3709,12 +3833,12 @@ function startDividerDrag(e, splitNode, dividerEl, container) {
   document.addEventListener('mouseup', onUp);
 }
 
-function startDividerDragTouch(e, splitNode, dividerEl, container) {
+function startDividerDragTouch(e, divider, dividerEl, container) {
+  const { splitNode } = divider;
   const isH = splitNode.direction === 'h';
   const touch = e.touches[0];
   const startPos = isH ? touch.clientX : touch.clientY;
-  const containerRect = container.getBoundingClientRect();
-  const totalSize = isH ? containerRect.width : containerRect.height;
+  const totalSize = dividerSpan(container, divider);
   const startRatio = splitNode.ratio;
   dividerEl._dragging = true;
   dividerEl.style.background = '#e94560';
@@ -4364,10 +4488,12 @@ function renderTabs() {
     const tab = document.createElement('div');
     tab.className = 'tab' + (t.id === activeTabId ? ' active' : '');
     tab.dataset.tabId = t.id;
-    tab.addEventListener('click', () => switchTab(t.id));
+    tab.addEventListener('pointerdown', startTabDrag);
+    tab.addEventListener('click', e => { if (!e.detail || !tab.dataset.dragged) switchTab(t.id); });
     tab.addEventListener('dblclick', (e) => {
       e.preventDefault();
       e.stopPropagation();
+      if (tab.dataset.dragged) return;
       const label = tab.querySelector('.tab-label');
       if (label) startRename(t.id, label);
     });
@@ -4525,6 +4651,7 @@ function tabTooltip(t) {
     if (auto && lines.indexOf(auto) === -1) lines.push(auto);
     if (t.cwd && tabFolderName(t.cwd) !== t.cwd) lines.push(t.cwd);
   }
+  if (canNest()) lines.push('Drag into a pane to split · Double-click to rename');
   return lines.join('\\n');
 }
 
@@ -6879,6 +7006,7 @@ async function init() {
     tabs.forEach((t, i) => {
       const isActive = (t.id === activeTabId);
       setTimeout(async () => {
+        if (!tabs.includes(t)) return;
         if (t.type === 'ssh') {
           try {
             await ensureRemoteWindow(t);
@@ -6900,8 +7028,10 @@ async function init() {
           url = buildTermUrl(t, { _activeSlots: activeSlots });
         }
         iframe.src = url;
-        if (isActive) iframe.classList.add('active');
+        // A drag can split restored tabs before their staggered frames arrive.
+        if (!isSplitActive() && activeTabId === t.id) iframe.classList.add('active');
         document.getElementById('termContainer').appendChild(iframe);
+        if (isSplitActive() && findPaneNode(splitRoot, t.id)) renderSplitLayout();
         if (t.type === 'desktop') loadDesktopIframe(iframe, t);
       }, isActive ? 0 : i * 300);
     });
