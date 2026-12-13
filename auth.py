@@ -8670,21 +8670,29 @@ def spawn_user_ttyd(username, password):
             # (and its first window) inherits it; set-environment below covers
             # a server that is already running. Only new windows pick it up.
             f' export PS0={shlex.quote(TAB_CMD_HOOK)};'
-            # Keep terminal startup independent from tab-name synchronization.
-            # A failed name operation must never prevent ttyd from attaching.
-            # Names are reconciled through /api/exec after the window is live.
-            r' tmux has-session -t "$S" 2>/dev/null || exec tmux new-session -s "$S" \; set -g mouse on \; set -g history-limit 10000 \; set -s set-clipboard on \; setw -g aggressive-resize on;'
-            r' tmux set-environment -g PS0 "$PS0" 2>/dev/null;'
-            r' tmux set -g mouse on 2>/dev/null; tmux set -g history-limit 10000 2>/dev/null; tmux set -s set-clipboard on 2>/dev/null; tmux set -g set-clipboard on 2>/dev/null; tmux setw -g aggressive-resize on 2>/dev/null;'
             r' RAW="$1"; case "$RAW" in *:*) SLOT="${RAW%%:*}"; ACTIVE="${RAW#*:}" ;; *) SLOT="$RAW"; ACTIVE="" ;; esac;'
             r' case "$SLOT" in (""|*[!0-9]*) SLOT=0 ;; esac;'
-            r' tmux list-windows -t "$S" -F "#{window_index}" | grep -q "^${SLOT}$" || tmux new-window -t "$S":${SLOT};'
+            # The base session must stay detached. Otherwise its first client
+            # follows every new window selected in the base, mirroring later tabs.
+            # Place the initial window at the requested slot in the same command
+            # queue (a restore can start anywhere). Another tab may win creation.
+            r' if ! tmux has-session -t "=$S" 2>/dev/null; then'
+            r' tmux new-session -d -s "$S" \; if-shell -F "#{!=:#{window_index},$SLOT}" "move-window -t :$SLOT" 2>/dev/null'
+            r' || tmux has-session -t "=$S" || exit 1; fi;'
+            r' tmux set-environment -g PS0 "$PS0" 2>/dev/null;'
+            r' tmux set -g mouse on 2>/dev/null; tmux set -g history-limit 10000 2>/dev/null; tmux set -s set-clipboard on 2>/dev/null; tmux set -g set-clipboard on 2>/dev/null; tmux setw -g aggressive-resize on 2>/dev/null;'
+            # A detached new-window leaves legacy clients on the base untouched.
+            # If another client wins the slot, look up its exact window ID again.
+            r' slot_id() { tmux list-windows -t "=$S" -F "#{window_index} #{window_id}" | sed -n "s/^$SLOT //p"; };'
+            r' W=$(slot_id); if [ -z "$W" ]; then'
+            r' W=$(tmux new-window -d -t "=$S:$SLOT" -P -F "#{window_id}" 2>/dev/null) || W=$(slot_id); fi;'
+            r' [ -n "$W" ] || { echo "Cannot open tmux slot $SLOT" >&2; exit 1; };'
             # NOTE: ACTIVE (a single client's tab list) is intentionally NOT used to kill
             # windows. A second device (phone/laptop) has its own tab layout, so trusting
             # one client's list would destroy another device's running windows. Windows
             # are closed explicitly via /api/exec `tmux kill-window` only when the user
             # closes a tab (see killTabWindow in the SPA).
-            r' exec tmux new-session -t "$S" \; set-option destroy-unattached on \; select-window -t :${SLOT}'
+            r' exec tmux new-session -t "$S" \; set-option destroy-unattached on \; select-window -t ":$W"'
         )
         ttyd_cmd = f"{shlex.quote(TTYD_BIN)} -W -a -i 127.0.0.1 -p {port} bash -lc {shlex.quote(tmux_cmd)} ttyd-tab"
         proc = subprocess.Popen(

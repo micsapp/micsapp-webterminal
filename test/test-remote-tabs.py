@@ -4,8 +4,12 @@
 import json
 import os
 import pathlib
+import shlex
+import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -243,7 +247,7 @@ class RemoteTabTests(unittest.TestCase):
         self.assertIn('"name": window_name', script)
         self.assertIn('"name": cfg["name"]', script)
 
-    def test_ttyd_launcher_keeps_name_sync_out_of_terminal_startup(self):
+    def _ttyd_launcher(self):
         process = mock.Mock()
         popen = mock.Mock(return_value=process)
         username = "session-name-sync-test"
@@ -256,11 +260,70 @@ class RemoteTabTests(unittest.TestCase):
         finally:
             auth.user_instances.pop(username, None)
 
-        launcher = popen.call_args.args[0][-1]
+        # Extract the command passed to bash -lc, without starting SSH or ttyd.
+        return shlex.split(popen.call_args.args[0][-1])[-2]
+
+    def test_ttyd_launcher_keeps_name_sync_out_of_terminal_startup(self):
+        launcher = self._ttyd_launcher()
         self.assertIn('RAW="$1"; case "$RAW"', launcher)
-        self.assertIn("|| exec tmux new-session", launcher)
+        self.assertIn('tmux new-session -d -s "$S"', launcher)
+        self.assertIn('tmux new-window -d -t "=$S:$SLOT"', launcher)
+        self.assertIn('exec tmux new-session -t "$S"', launcher)
         self.assertNotIn('NAME="$2"', launcher)
         self.assertNotIn("rename-window", launcher)
+
+    @unittest.skipUnless(shutil.which("tmux") and hasattr(os, "openpty"), "needs tmux and PTYs")
+    def test_tabs_keep_independent_windows_on_create_and_restore(self):
+        # Give real tmux clients separate terminals, as ttyd would. Keep the
+        # socket path short on macOS and never touch the user's tmux server.
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            tmux = [shutil.which("tmux"), "-S", tmp + "/socket", "-f", "/dev/null"]
+            wrapper = pathlib.Path(tmp) / "tmux"
+            wrapper.write_text('#!/bin/sh\nexec ' + shlex.join(tmux) + ' "$@"\n')
+            wrapper.chmod(0o700)
+            env = dict(PATH=tmp + os.pathsep + os.environ["PATH"],
+                       TERM="xterm-256color", HOME=tmp, SHELL="/bin/sh")
+            with mock.patch.object(auth, "TMUX_SESSION", "web-test"):
+                launcher = self._ttyd_launcher()
+
+            def query(*args):
+                return subprocess.run(tmux + list(args), env=env, capture_output=True,
+                                      text=True, timeout=5).stdout.splitlines()
+
+            clients = []
+            try:
+                # Start on a nonzero slot with no base session, then open other
+                # slots and reconnect to the original window from a new client.
+                for arg in ("5:5,0,6", "0", "6", "5"):
+                    master, slave = os.openpty()
+                    with os.fdopen(slave, "wb") as terminal:
+                        proc = subprocess.Popen(
+                            ["bash", "-c", launcher, "ttyd-tab", arg], env=env,
+                            stdin=terminal, stdout=terminal, stderr=terminal,
+                            start_new_session=True,
+                        )
+                    clients.append((proc, master))
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        self.assertIsNone(proc.poll(), "tmux client exited during startup")
+                        rows = query("list-clients", "-F", "#{client_pid} #{window_index} #{window_id}")
+                        if len(rows) == len(clients):
+                            break
+                        time.sleep(0.05)
+                    windows = {int(pid): (slot, wid) for pid, slot, wid in map(str.split, rows)}
+                    self.assertEqual([windows[p.pid][0] for p, _ in clients],
+                                     ["5", "0", "6", "5"][:len(clients)])
+                    if len(clients) == 1:
+                        self.assertEqual(query("list-windows", "-t", "=web-test", "-F", "#{window_index}"), ["5"])
+                ids = [windows[p.pid][1] for p, _ in clients]
+                self.assertEqual(len(set(ids)), 3)
+                self.assertEqual(ids[0], ids[3])
+                self.assertEqual(query("display-message", "-p", "-t", "=web-test:", "#{session_attached}"), ["0"])
+            finally:
+                query("kill-server")
+                for proc, master in clients:
+                    os.close(master)
+                    proc.wait(timeout=5)
 
     def test_catalog_sync_passes_only_tunnel_hosts_once(self):
         servers = auth.validate_server_repository(repository_document())
@@ -351,7 +414,8 @@ class RemoteTabTests(unittest.TestCase):
         for fragment in (
             "function reconcileSessionNames(sessions)",
             'RAW="$1"; case "$RAW"',
-            "|| exec tmux new-session",
+            'tmux new-session -d -s "$S"',
+            'tmux new-window -d -t "=$S:$SLOT"',
             "def build_remote_window_script(server, slot, name=None):",
         ):
             self.assertIn(fragment, installer)
