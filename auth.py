@@ -2706,6 +2706,7 @@ __PWA_HEAD__
 
   /* Terminal container */
   .term-container {
+    --pane-status-height: 24px;
     flex: 1;
     min-height: 0;
     min-width: 0;
@@ -2771,21 +2772,55 @@ __PWA_HEAD__
   }
   .split-container.split-h > .split-divider::after { width: 2px; height: 32px; }
   .split-container.split-v > .split-divider::after { width: 32px; height: 2px; }
-  /* Pane label (top-left, shows tab name) */
+  /* The same position number appears in the tab strip and its pane footer. */
+  .tab-number {
+    display: inline-grid;
+    place-items: center;
+    min-width: 17px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 4px;
+    background: #293957;
+    color: #ced9ed;
+    font: 600 11px/1 ui-monospace, monospace;
+    flex: none;
+  }
+  .tab-bar:not(.split-mode) .tab-number { display: none; }
+  .tab.active .tab-number, .split-pane-label.active .tab-number {
+    color: #fff;
+    background: #ba304e;
+  }
   .split-pane-label {
     position: absolute;
-    top: 4px; left: 8px;
-    font-size: 10px;
-    color: #7a7a9e;
-    background: rgba(22, 33, 62, 0.8);
-    padding: 1px 6px;
-    border-radius: 3px;
-    z-index: 2;
-    pointer-events: none;
-    opacity: 0;
-    transition: opacity 0.2s;
+    z-index: 3;
+    height: var(--pane-status-height);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 0 10px;
+    border: none;
+    background: #111a30;
+    color: #bac8df;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    overflow: hidden;
+    white-space: nowrap;
+    cursor: pointer;
   }
-  .split-pane:hover > .split-pane-label { opacity: 1; }
+  .split-pane-label.active {
+    background: #202a46;
+    box-shadow: inset 3px 0 #e94560;
+    color: #fff;
+  }
+  .split-pane-label:hover { background: #263859; }
+  .split-pane-label:focus-visible { outline: 2px solid #74b8ff; outline-offset: -2px; }
+  .split-pane-name { overflow: hidden; text-overflow: ellipsis; }
+  .split-pane-slot {
+    margin-left: auto;
+    color: #9dadc9;
+    font: 11px/1 ui-monospace, monospace;
+  }
 
   /* Mobile responsive */
   @media (max-width: 600px) {
@@ -3532,8 +3567,6 @@ function startTabDrag(event) {
     splitRoot = plan.tree;
     focusSplitPane(tabId);
     renderSplitLayout();
-    updateDocumentTitle();
-    revealActiveTab();
     updateSplitButtons();
     saveSplitState();
     focusActiveTerminal();
@@ -3604,8 +3637,7 @@ async function tileSessions(slotFilter) {
   closeSessions();
   if (ordered.length <= 1) { if (ordered[0]) switchTab(ordered[0].id); unsplit(); return; }
   splitRoot = buildGridSplit(ordered.map(t => ({ type: 'pane', tabId: t.id })));
-  focusedPaneTabId = ordered[0].id;
-  activeTabId = ordered[0].id;
+  focusSplitPane(ordered[0].id);
   renderSplitLayout();
   updateSplitButtons();
   saveSplitState();
@@ -3653,6 +3685,7 @@ function closeSplitPane(tabId) {
 
 function renderSingleLayout() {
   const container = document.getElementById('termContainer');
+  document.getElementById('tabBar').classList.remove('split-mode');
   // Remove overlay elements (dividers, labels)
   container.querySelectorAll('.split-divider-overlay, .split-pane-label').forEach(el => el.remove());
   // Clear ALL split-related inline styles and let CSS classes handle visibility
@@ -3701,11 +3734,11 @@ function computeSplitRects(node, rect) {
 
 function renderSplitLayout() {
   const container = document.getElementById('termContainer');
+  document.getElementById('tabBar').classList.add('split-mode');
   // Remove old overlay dividers and labels
   container.querySelectorAll('.split-divider-overlay, .split-pane-label').forEach(el => el.remove());
   // Compute layout as percentages
   const layout = computeSplitRects(splitRoot, { top: 0, left: 0, width: 100, height: 100 });
-  const panesInUse = new Set(layout.panes.map(p => p.tabId));
   // Position iframes — never move them in DOM, just set position/size
   tabs.forEach(t => {
     const f = document.getElementById('frame-' + t.id);
@@ -3722,7 +3755,8 @@ function renderSplitLayout() {
       f.style.left = pane.rect.left + '%';
       f.style.top = pane.rect.top + '%';
       f.style.width = pane.rect.width + '%';
-      f.style.height = pane.rect.height + '%';
+      // Reserve space below the iframe so the shell prompt and tmux line stay visible.
+      f.style.height = 'calc(' + pane.rect.height + '% - var(--pane-status-height))';
       f.style.outline = t.id === focusedPaneTabId ? '2px solid #e94560' : '1px solid #0f3460';
       f.style.outlineOffset = t.id === focusedPaneTabId ? '-2px' : '-1px';
       f.style.zIndex = t.id === focusedPaneTabId ? '1' : '0';
@@ -3763,18 +3797,39 @@ function renderSplitLayout() {
     }, { passive: false });
     container.appendChild(div);
   });
-  // Add pane labels
+  // Keep browser-local tab numbers out of tmux, which can be shared by devices
+  // with different tabs, different ordering, and different split layouts.
   layout.panes.forEach(p => {
-    const t = tabs.find(t => t.id === p.tabId);
-    const label = document.createElement('div');
+    const label = document.createElement('button');
+    label.type = 'button';
     label.className = 'split-pane-label';
     label.dataset.tabId = p.tabId;
-    label.textContent = t ? tabDisplayName(t) : p.tabId;
-    label.style.position = 'absolute';
-    label.style.left = 'calc(' + p.rect.left + '% + 8px)';
-    label.style.top = 'calc(' + p.rect.top + '% + 4px)';
-    label.style.zIndex = '3';
+    label.innerHTML = '<span class="tab-number"></span><span class="split-pane-name"></span><span class="split-pane-slot"></span>';
+    label.style.left = p.rect.left + '%';
+    label.style.width = p.rect.width + '%';
+    label.style.bottom = (100 - p.rect.top - p.rect.height) + '%';
+    label.addEventListener('click', () => {
+      focusSplitPane(p.tabId);
+      focusActiveTerminal();
+    });
     container.appendChild(label);
+  });
+  updatePaneStatusBars();
+}
+
+function updatePaneStatusBars() {
+  document.querySelectorAll('#termContainer .split-pane-label').forEach(bar => {
+    const index = tabs.findIndex(t => t.id === bar.dataset.tabId);
+    if (index < 0) return;
+    const t = tabs[index];
+    const name = tabDisplayName(t);
+    const slot = isTerminalTab(t) && Number.isInteger(t.windowSlot) ? 'tmux ' + t.windowSlot : '';
+    bar.querySelector('.tab-number').textContent = index + 1;
+    bar.querySelector('.split-pane-name').textContent = name;
+    bar.querySelector('.split-pane-slot').textContent = slot;
+    bar.title = 'Tab ' + (index + 1) + ' · ' + name + (slot ? ' · ' + slot : '');
+    bar.setAttribute('aria-label', 'Focus ' + bar.title);
+    bar.classList.toggle('active', t.id === focusedPaneTabId);
   });
 }
 
@@ -3793,6 +3848,9 @@ function focusSplitPane(tabId) {
   document.querySelectorAll('#tabBar .tab').forEach(el => {
     el.classList.toggle('active', el.dataset.tabId === tabId);
   });
+  updatePaneStatusBars();
+  updateDocumentTitle();
+  revealActiveTab();
 }
 
 // The ratio belongs to this pair of panes, which can be nested in a smaller area.
@@ -3862,6 +3920,7 @@ function startDividerDragTouch(e, divider, dividerEl, container) {
 
 function updateSplitButtons() {
   const active = isSplitActive();
+  if (active) revealActiveTab();
   const btn = document.getElementById('unsplitBtn');
   if (btn) btn.style.display = active ? '' : 'none';
   // Mobile hamburger split items
@@ -3915,19 +3974,25 @@ window.addEventListener('resize', () => {
   updateSplitButtons();
 });
 
-// Detect clicks on iframes to focus the correct pane
-// When an iframe gets focus, window blur fires; we check which iframe has focus
+function focusFramePane(frame) {
+  if (!isSplitActive() || !frame || frame.tagName !== 'IFRAME' || !frame.id.startsWith('frame-')) return;
+  const tabId = frame.id.slice(6);
+  if (tabId !== focusedPaneTabId && findPaneNode(splitRoot, tabId)) focusSplitPane(tabId);
+}
+
+// Moving directly between two terminals need not blur the parent window.
+// Listen inside same-origin frames after each load, including reconnects.
+document.getElementById('termContainer').addEventListener('load', e => {
+  const frame = e.target;
+  if (frame.tagName !== 'IFRAME' || !frame.contentDocument) return;
+  const focus = () => focusFramePane(frame);
+  frame.contentWindow.addEventListener('focus', focus);
+  frame.contentWindow.addEventListener('pointerdown', focus, true);
+}, true);
+
+// Cross-origin web tabs can only be observed from the parent.
 window.addEventListener('blur', () => {
-  if (!isSplitActive()) return;
-  setTimeout(() => {
-    const active = document.activeElement;
-    if (active && active.tagName === 'IFRAME' && active.id.startsWith('frame-')) {
-      const tabId = active.id.replace('frame-', '');
-      if (tabId !== focusedPaneTabId && findPaneNode(splitRoot, tabId)) {
-        focusSplitPane(tabId);
-      }
-    }
-  }, 0);
+  if (isSplitActive()) setTimeout(() => focusFramePane(document.activeElement), 0);
 });
 
 // Helper: get all iframes including those in split panes
@@ -4484,7 +4549,7 @@ function renderTabs() {
   updateDocumentTitle();
   const bar = document.getElementById('tabBar');
   bar.innerHTML = '';
-  tabs.forEach(t => {
+  tabs.forEach((t, index) => {
     const tab = document.createElement('div');
     tab.className = 'tab' + (t.id === activeTabId ? ' active' : '');
     tab.dataset.tabId = t.id;
@@ -4498,6 +4563,10 @@ function renderTabs() {
       if (label) startRename(t.id, label);
     });
 
+    const number = document.createElement('span');
+    number.className = 'tab-number';
+    number.textContent = index + 1;
+    tab.appendChild(number);
     const label = document.createElement('span');
     label.className = 'tab-label';
     label.textContent = tabDisplayName(t);
@@ -4513,6 +4582,7 @@ function renderTabs() {
     }
     bar.appendChild(tab);
   });
+  updatePaneStatusBars();
   revealActiveTab();
 }
 
@@ -4671,10 +4741,7 @@ function updateTabLabels() {
     const tip = tabTooltip(t);
     if (el.title !== tip) el.title = tip;
   });
-  document.querySelectorAll('.split-pane-label[data-tab-id]').forEach(el => {
-    const t = tabs.find(x => x.id === el.dataset.tabId);
-    if (t && el.textContent !== tabDisplayName(t)) el.textContent = tabDisplayName(t);
-  });
+  updatePaneStatusBars();
   if (activeResized) revealActiveTab();
   updateDocumentTitle();
 }

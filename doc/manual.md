@@ -132,7 +132,9 @@ Drag a tab that's already visible onto another pane to move it. If you have only
 | Split vertically | **Split Down** | `Ctrl+Shift+-` |
 | Close split | **Unsplit** | `Ctrl+Shift+U` |
 
-Each pane shows a different tab. Click a pane to focus it, then use the tab bar to change which session is displayed. You can drag the divider to resize panes.
+The status bar at the bottom of each pane shows the same number and name as its tab at the top. Terminal panes also show the tmux window number on the right. This can differ from the tab number because each browser arranges its own tabs.
+
+Click a pane or its status bar to focus it, then use the tab bar to change which session is displayed. You can drag the divider to resize panes.
 
 ---
 

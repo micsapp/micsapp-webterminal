@@ -3,7 +3,7 @@
 /**
  * 04 — Split Panes
  *
- * Covers: SPLIT-01 through SPLIT-09
+ * Covers: SPLIT-01 through SPLIT-10
  * - Split right / split down / unsplit
  * - Resize divider drag
  * - Split state persistence
@@ -94,6 +94,17 @@ describe('Split Panes', () => {
     });
   });
 
+  function checkPaneHeight(frame, fraction) {
+    const container = frame.parentElement;
+    const bar = container.querySelector('.split-pane-label[data-tab-id="' + frame.id.slice(6) + '"]');
+    const pane = frame.getBoundingClientRect();
+    const status = bar.getBoundingClientRect();
+    expect(status.left).to.be.closeTo(pane.left, 1);
+    expect(status.width).to.be.closeTo(pane.width, 1);
+    expect(status.top).to.be.closeTo(pane.bottom, 1);
+    expect(status.bottom - pane.top).to.be.closeTo(container.clientHeight * fraction, 1);
+  }
+
   describe('Drag a tab to split (SPLIT-09)', () => {
     // Use viewport coordinates in the app window, independent of Cypress's
     // runner scale and of the open file panel.
@@ -123,7 +134,7 @@ describe('Split Panes', () => {
       drag(0, 0.5, 0.1, { side: 'above' });
       cy.get('#termContainer iframe:visible').should('have.length', 2);
       cy.get('#frame-tab-1').should(frame => {
-        expect(frame[0].style.height).to.equal('50%');
+        checkPaneHeight(frame[0], 0.5);
         expect(frame[0].style.top).to.equal('0%');
       });
       cy.get('#tabBar .tab.active').should('have.attr', 'data-tab-id', 'tab-1');
@@ -143,7 +154,9 @@ describe('Split Panes', () => {
           expect(first.style.left).to.equal('50%');
           expect(second.style.top).to.equal('50%');
           expect(third.style.width).to.equal('50%');
-          expect(third.style.height).to.equal('100%');
+          checkPaneHeight(first, 0.5);
+          checkPaneHeight(second, 0.5);
+          checkPaneHeight(third, 1);
         });
         cy.get('.split-divider-overlay').should('have.length', 2);
       });
@@ -156,6 +169,57 @@ describe('Split Panes', () => {
       drag(0, 0.1, 0.5);
       cy.get('#termContainer iframe').should('have.length', 1);
       cy.get('.split-divider-overlay').should('not.exist');
+    });
+  });
+
+  describe('Pane status bars (SPLIT-10)', () => {
+    it('matches tab positions and names, keeps tmux slots separate, and focuses without swapping', () => {
+      cy.get('#termContainer .split-pane-label').should('not.exist');
+      cy.window().then(win => {
+        win.addTab(13, 'Build');
+        win.addTab(7, 'Build');
+        win.splitRight();
+      });
+      const bar = '.split-pane-label[data-tab-id="tab-2"]';
+      cy.get(bar + ' .tab-number').should('have.text', '2');
+      cy.get(bar + ' .split-pane-name').should('have.text', 'Build');
+      cy.get(bar + ' .split-pane-slot').should('have.text', 'tmux 13');
+      cy.get('#tabBar .tab[data-tab-id="tab-2"] .tab-number').should('be.visible').and('have.text', '2');
+      cy.get(bar).click().should('have.class', 'active');
+      cy.get('#tabBar .tab.active').should('have.attr', 'data-tab-id', 'tab-2');
+      cy.get('#frame-tab-2').should(f => expect(f[0].style.left).to.equal('50%'));
+      cy.window().then(win => {
+        win.renameTab('tab-2', 'Build <test>');
+        win.removeTab('tab-1');
+      });
+      cy.get(bar + ' .split-pane-name').should('have.text', 'Build <test>');
+      cy.get(bar + ' .tab-number').should('have.text', '1');
+      cy.get(bar + ' .split-pane-slot').should('have.text', 'tmux 13');
+      cy.get('#unsplitBtn').click();
+      cy.get('.split-pane-label').should('not.exist');
+      cy.get('#tabBar .tab-number').should('not.be.visible');
+      cy.get('#frame-tab-2').should(f => expect(f[0].clientHeight).to.equal(f[0].parentElement.clientHeight));
+    });
+
+    it('keeps automatic labels synchronized with the tab strip', () => {
+      cy.get('#splitRightBtn').click();
+      cy.window().then(win => {
+        win.applyTabMeta([{ slot: 0, path: '/home/mli/projects', cmd: 'codex', lastCmd: '' }]);
+      });
+      cy.get('.split-pane-label[data-tab-id="tab-1"] .split-pane-name').should('have.text', 'projects: codex');
+      cy.get('#tabBar .tab[data-tab-id="tab-1"] .tab-label').should('have.text', 'projects: codex');
+    });
+
+    it('tracks direct clicks between terminal frames without a parent blur', () => {
+      cy.get('#splitRightBtn').click();
+      for (const id of ['tab-1', 'tab-2']) {
+        cy.get('#frame-' + id).its('0.contentDocument.body').should('not.be.empty').then(body => {
+          const win = body.ownerDocument.defaultView;
+          body.dispatchEvent(new win.PointerEvent('pointerdown', { bubbles: true }));
+        });
+        cy.get('.split-pane-label.active').should('have.attr', 'data-tab-id', id);
+        cy.get('#tabBar .tab.active').should('have.attr', 'data-tab-id', id);
+      }
     });
   });
 
