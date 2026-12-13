@@ -270,7 +270,10 @@ printf '{}\n' > "$TEST_CREDS"
 install_cloudflared() { :; }
 ensure_auth() { :; }
 enable_ssh_server() { printf 'called\n' > "$TEST_SSH_MARKER"; }
-pgrep() { return 0; }
+# The installer may replace the real cloudflared tmux session if it thinks
+# the demo tunnel is offline. Keep this test away from the host's sessions.
+tunnel_has_active_connections() { return 0; }
+tmux() { fail "installer attempted to use the host tmux server"; }
 cloudflared() {
   if [ "${1:-}" = "--version" ]; then
     printf 'cloudflared test\n'
